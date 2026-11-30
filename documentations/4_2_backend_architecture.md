@@ -1,154 +1,61 @@
-\# Office Inventory Dashboard — Backend Architecture
+# Office Inventory Dashboard — Backend Architecture (Supabase)
 
+- **문서 버전:** v2.0 (Minimal / Supabase)
+- **연관 문서:** `0_one_pager.md`, `1_product_requirements_document.md`, `2_user_stories.md`, `3_user_flow_and_screens.md`, `4_tech_spec.md`
+- **상태:** Draft
 
+---
 
-\- \*\*문서 버전:\*\* v1.1
+## 1. 백엔드(Supabase) 설계 목표
+1. **별도 서버 없는 단순 구성:** 커스텀 백엔드 서버 구축 없이 Supabase PostgreSQL과 RPC 함수만으로 MVP 백엔드 역할을 수행한다.
+2. **원자적 재고 트랜잭션:** 재고 수량 변경(`items.current_stock`)과 입출고 이력 생성(`inventory_logs`)을 단일 DB 트랜잭션으로 처리해 정합성을 유지한다.
+3. **음수 재고 및 이력 훼손 방지:** DB 제약조건(`CHECK`), 트랜잭션 내 검증, 이력 보존 정책으로 데이터 오류를 예방한다.
 
-\- \*\*연관 문서:\*\* `0\_one\_pager.md`, `1\_product\_requirements\_document.md`, `2\_user\_stories.md`, `3\_user\_flow\_and\_screens.md`, `4\_tech\_spec.md`
+---
 
-\- \*\*상태:\*\* Draft
+## 2. Supabase 구성 요소 및 SQL 관리 구조
 
+### 2.1 활용 기능
+* **Supabase Database (PostgreSQL):** `items`, `inventory_logs` 테이블 및 인덱스 관리
+* **Postgres Functions (RPC):** 입출고(`IN`, `OUT`) 및 재고조정(`ADJUST`) 트랜잭션 처리
+* **Supabase Dashboard / SQL Editor:** 스키마 마이그레이션, 초기 시드 데이터 입력, 데이터 조회
 
+### 2.2 권장 SQL / 문서 관리 구조
+    supabase/
+    ├── migrations/
+    │   ├── 001_create_tables.sql     # items, inventory_logs 테이블 및 제약조건/인덱스
+    │   └── 002_stock_transaction_rpc.sql # 원자적 입출고 처리 RPC 함수
+    └── seed.sql                      # 초기 샘플 비품 및 이력 데이터
 
-\---
+---
 
+## 3. 핵심 트랜잭션 로직 (Postgres RPC)
 
+입출고(`IN`, `OUT`) 및 재고조정(`ADJUST`)은 클라이언트에서 수량을 각각 계산해 업데이트하지 않고, 단일 DB 함수(`record_stock_transaction`) 내부 트랜잭션으로 처리한다.
 
-\## 1. 백엔드 설계 목표
+1. 대상 비품 행 조회 및 활성 상태(`is_active = true`) 확인 (`FOR UPDATE`로 동시 요청 직렬화)
+2. 변동 전 재고(`stock_before`) 기준 유형별 재고 계산
+   * `IN`: `stock_after = stock_before + p_quantity` (`p_quantity > 0`)
+   * `OUT`: `stock_before >= p_quantity` 확인 후 `stock_after = stock_before - p_quantity` (`p_quantity > 0`, 부족 시 예외 발생)
+   * `ADJUST`: 실사 기준 조정 재고 반영 및 변동량 기록
+3. `items.current_stock` 및 `updated_at` 갱신
+4. `inventory_logs`에 변동 전·후 수량(`stock_before`, `stock_after`), `type`, `quantity`, `actor_name`, `note` 기록 후 커밋
 
-1\. \*\*원자적 트랜잭션 보장:\*\* 재고 수량 변경(`items.current\_stock`)과 입출고 이력 생성(`inventory\_logs`)을 단일 데이터베이스 트랜잭션으로 처리해 데이터 불일치를 방지한다.
+---
 
-2\. \*\*동시성 및 음수 재고 방어:\*\* 동시 출고 요청이나 잘못된 수량 입력으로 재고가 음수가 되거나 이중 반영되지 않도록 검증과 DB 제약조건을 함께 적용한다.
+## 4. 비품 마스터 및 이력 정책
 
-3\. \*\*명확한 계층 분리:\*\* 라우팅/컨트롤러, 스키마 검증, 비즈니스 서비스, 데이터 접근 계층을 분리해 유지보수와 테스트를 쉽게 한다.
+### 4.1 비품 등록, 수정 및 비활성화
+* **신규 등록:** 필수값(`name`, `category`, `unit`, `current_stock`, `safety_stock`) 검증 후 `items`에 삽입; 필요 시 초기 재고 등록 이력을 함께 남긴다.
+* **정보 수정:** 품목명, 카테고리, 단위, 최소 재고, 보관 위치, 설명 수정 시 `updated_at`을 갱신한다.
+* **비활성화(Soft Delete):** 단종·미사용 품목은 행을 삭제하지 않고 `is_active = false`로 전환해 기존 `inventory_logs` 참조를 유지하고 대시보드·목록 집계에서 제외한다.
 
+### 4.2 이력 불변성 및 인덱스
+* **이력 불변(Append-Only):** 생성된 `inventory_logs` 레코드는 수정·삭제하지 않으며, 재고 오차는 `ADJUST` 기록으로 남긴다.
+* **인덱스:** `items(is_active, category)`, `inventory_logs(item_id, created_at DESC)`, `inventory_logs(created_at DESC, type)` 인덱스를 두어 필터 및 최신순 조회를 빠르게 한다.
 
+---
 
-\---
-
-
-
-\## 2. 기술 스택 및 디렉토리 구조
-
-
-
-\### 2.1 백엔드 스택
-
-\* \*\*런타임 및 프레임워크:\*\* Node.js + TypeScript (Express 또는 Fastify)
-
-\* \*\*유효성 검증:\*\* Zod
-
-\* \*\*ORM 및 데이터베이스:\*\* Prisma ORM + PostgreSQL
-
-
-
-\### 2.2 디렉토리 구조
-
-&#x20;   backend/
-
-&#x20;   ├── prisma/
-
-&#x20;   │   ├── schema.prisma           # items, inventory\_logs 스키마 및 인덱스
-
-&#x20;   │   └── seed.ts                 # 초기 비품 및 이력 시드 데이터
-
-&#x20;   ├── src/
-
-&#x20;   │   ├── config/                 # 환경변수 로드 및 Prisma 클라이언트 초기화
-
-&#x20;   │   ├── middlewares/            # roleGuard, errorHandler, requestLogger
-
-&#x20;   │   ├── modules/
-
-&#x20;   │   │   ├── dashboard/          # dashboard.routes.ts, dashboard.controller.ts, dashboard.service.ts
-
-&#x20;   │   │   ├── items/              # items.routes.ts, items.controller.ts, items.service.ts, items.schema.ts
-
-&#x20;   │   │   └── logs/               # logs.routes.ts, logs.controller.ts, logs.service.ts, logs.schema.ts
-
-&#x20;   │   ├── utils/                  # AppError, calculateStockStatus
-
-&#x20;   │   ├── app.ts                  # 미들웨어 및 라우터 등록
-
-&#x20;   │   └── server.ts               # 서버 실행 엔트리포인트
-
-&#x20;   └── package.json
-
-
-
-\---
-
-
-
-\## 3. 핵심 비즈니스 로직 및 트랜잭션 처리
-
-
-
-\### 3.1 입출고 및 재고조정 트랜잭션 (`POST /api/v1/items/:id/transactions`)
-
-1\. 대상 비품 조회 및 활성 상태(`is\_active === true`) 확인
-
-2\. 거래 유형(`IN`, `OUT`, `ADJUST`)에 따른 변동 전·후 재고 계산
-
-&#x20;  \* `IN`: `stock\_after = stock\_before + quantity` (`ADMIN` 전용)
-
-&#x20;  \* `OUT`: `stock\_before >= quantity` 검증 후 `stock\_after = stock\_before - quantity` (`USER` / `ADMIN` 허용)
-
-&#x20;  \* `ADJUST`: 실사 기준 조정 수량 반영 및 변동량 기록 (`ADMIN` 전용, 사유/메모 기재 권장)
-
-3\. `items.current\_stock` 업데이트와 `inventory\_logs` 레코드 생성을 단일 트랜잭션으로 커밋
-
-4\. 재고 상태(`OUT\_OF\_STOCK` / `LOW\_STOCK` / `NORMAL`)를 계산해 응답에 포함
-
-
-
-\### 3.2 비품 마스터 등록, 수정 및 비활성화
-
-\* \*\*신규 등록 (`POST /api/v1/items`):\*\* 필수값 검증 후 비품 생성; 초기 재고가 `0`보다 큰 경우 초기 재고 반영 이력을 함께 남길 수 있도록 구성
-
-\* \*\*정보 수정 (`PATCH /api/v1/items/:id`):\*\* 품목명, 카테고리, 단위, 최소 재고, 보관 위치, 설명 수정 및 `updated\_at` 갱신
-
-\* \*\*비활성화 (`DELETE /api/v1/items/:id`):\*\* 물리 삭제 대신 `is\_active = false`로 Soft Delete 처리해 기존 `inventory\_logs` 이력 참조를 보존하고 활성 목록·KPI 집계에서 제외
-
-
-
-\---
-
-
-
-\## 4. 권한 제어 및 입력 검증 정책
-
-
-
-\### 4.1 역할 가드 (`roleGuard`)
-
-\* MVP 단계에서는 요청 헤더(예: `x-user-role: ADMIN | USER`) 또는 경량 세션 기준으로 역할을 판별한다.
-
-\* 비품 등록·수정·비활성화 및 `IN`, `ADJUST` 트랜잭션은 `ADMIN` 권한을 요구하며, 일반 직원 요청 시 `403` 에러를 반환한다.
-
-\* 추후 사내 인증(JWT / OAuth2) 도입 시 미들웨어에서 사용자·역할을 주입하는 방식으로 확장한다.
-
-
-
-\### 4.2 Zod 스키마 검증
-
-\* `quantity` 및 `safety\_stock`: 정수 검증 및 하한선(`quantity >= 1`, `safety\_stock >= 0`) 적용
-
-\* `name`, `category`, `unit`, `actor\_name`: 공백 문자열(`trim().min(1)`) 차단
-
-\* `type`: `'IN' | 'OUT' | 'ADJUST'` 허용 목록 제한
-
-
-
-\---
-
-
-
-\## 5. 이력 불변성, 인덱스 및 에러 처리
-
-\* \*\*이력 불변(Append-Only):\*\* 생성된 입출고 이력은 수정·삭제 API를 제공하지 않으며, 재고 오차는 `ADJUST` 트랜잭션으로 기록한다.
-
-\* \*\*인덱스:\*\* `items(is\_active, category)`, `inventory\_logs(item\_id, created\_at)`, `inventory\_logs(created\_at, type)` 조합으로 필터 및 정렬 조회 성능을 확보한다.
-
-\* \*\*표준 에러 응답:\*\* 유효성 오류(`400`), 재고 부족(`400`), 권한 없음(`403`), 대상 없음(`404`), 서버 오류(`500`)를 일관된 JSON 포맷으로 반환한다.
-
+## 5. 권한 및 보안 단계적 적용
+* **초기 MVP:** 사내 내부망 또는 소규모 팀 기준으로 빠르게 검증할 수 있도록 화면의 역할 모드(`USER` / `ADMIN`)와 `localStorage`를 중심으로 시작한다.
+* **후속 고도화:** 외부 노출이 있거나 사용자별 접근 통제가 필요해지면 Supabase Auth와 Row Level Security(RLS) 정책을 단계적으로 적용한다.
